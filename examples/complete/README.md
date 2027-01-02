@@ -54,8 +54,8 @@ The certificate is self-signed, so the example needs no domain. The environment 
 workspace (`terraform.workspace`), not a variable. Run it with `just e2e complete`, which applies the stack
 then always destroys it.
 
-The plan warns about deletion protection, about the log bucket, which a destroy empties, about the VPC, which
-has no flow log, and about the imported certificate, which AWS does not renew. A test stack can do without them.
+The plan warns about deletion protection, about the log bucket, which a destroy empties, and about the
+imported certificate, which AWS does not renew. A test stack can do without them.
 
 [![Terraform Registry](https://img.shields.io/badge/registry-libre--devops-7B42BC?logo=terraform&logoColor=white)](https://registry.terraform.io/namespaces/libre-devops)
 

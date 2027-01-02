@@ -27,7 +27,7 @@ self-signed, so the example needs no domain, and nothing outside the VPC can rea
 from the Terraform workspace (`terraform.workspace`), not a variable. Run it with `just e2e minimal`, which
 applies the stack then always destroys it.
 
-The plan warns that the load balancer has no access logs and no deletion protection, that the VPC has no
-flow log, and that AWS does not renew an imported certificate. A test stack can do without all four.
+The plan warns that the load balancer has no access logs and no deletion protection, and that AWS does not
+renew an imported certificate. A test stack can do without all three.
 
 [![Terraform Registry](https://img.shields.io/badge/registry-libre--devops-7B42BC?logo=terraform&logoColor=white)](https://registry.terraform.io/namespaces/libre-devops)
