@@ -50,8 +50,9 @@ resource "aws_network_interface" "this" {
   subnet_id = aws_subnet.this["a"].id
 }
 
-# Two log buckets whose names AWS makes up, so that neither is known at plan.
-resource "aws_s3_bucket" "logs" {
+# The names of two log buckets, made up at apply so that neither is known at plan. The statements need
+# the names and nothing else of a bucket, so no bucket is made here.
+resource "terraform_data" "logs" {
   for_each = toset(["access", "connection"])
 }
 
@@ -80,8 +81,8 @@ module "lb" {
       security_groups = [aws_security_group.this.id]
 
       enable_deletion_protection = true
-      access_logs                = { bucket = aws_s3_bucket.logs["access"].bucket }
-      connection_logs            = { bucket = aws_s3_bucket.logs["connection"].bucket }
+      access_logs                = { bucket = terraform_data.logs["access"].id }
+      connection_logs            = { bucket = terraform_data.logs["connection"].id }
 
       listeners = {
         https = {
@@ -125,7 +126,7 @@ output "log_bucket_policy_statements" {
 
 output "log_buckets" {
   description = "Names of the two log buckets."
-  value       = [for bucket in aws_s3_bucket.logs : bucket.bucket]
+  value       = [for name in terraform_data.logs : name.id]
 }
 
 output "target_groups" {
