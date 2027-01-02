@@ -14,13 +14,18 @@
 
 # Minimal example
 
-**Billed by the hour while it exists**: one load balancer. Destroy it when you have finished with it.
+**Billed by the hour while it exists**: one load balancer, at $0.02646 an hour in
+[Europe (London)](https://aws.amazon.com/elasticloadbalancing/pricing/). Destroy it when you have finished with
+it.
 
-The smallest useful call to this module: one internal application load balancer that answers HTTPS with a
-fixed response, and the redirect from port 80 that the module adds. The certificate is self-signed, so the
-example needs no domain, and nothing outside the VPC can reach it. The environment comes from the Terraform
-workspace (`terraform.workspace`), not a variable. Run it with `just e2e minimal`, which applies the stack
-then always destroys it.
+The smallest call that sends traffic on: one internal application load balancer with one listener, which
+forwards to one target group, and the redirect from port 80 that the module adds. The target group is empty,
+as it is before an Auto Scaling group or an Amazon ECS service fills it, so a request gets a 503.
+
+The security group takes 443 and 80 from the range of the VPC, and lets 8080 out to it. The certificate is
+self-signed, so the example needs no domain, and nothing outside the VPC can reach it. The environment comes
+from the Terraform workspace (`terraform.workspace`), not a variable. Run it with `just e2e minimal`, which
+applies the stack then always destroys it.
 
 The plan warns that the load balancer has no access logs and no deletion protection, that the VPC has no
 flow log, and that AWS does not renew an imported certificate. A test stack can do without all four.
@@ -34,8 +39,9 @@ flow log, and that AWS does not renew an imported certificate. A test stack can 
 locals {
   region = lookup(var.regions, var.loc, "eu-west-2")
 
-  vpc_name         = "vpc-${var.short}-${var.loc}-${terraform.workspace}-001"
-  group_name       = "secgrp-${var.short}-${var.loc}-${terraform.workspace}-001"
+  app_name         = "tg-${var.short}-${var.loc}-${terraform.workspace}-min-001"
+  vpc_name         = "vpc-${var.short}-${var.loc}-${terraform.workspace}-lb-min"
+  group_name       = "secgrp-${var.short}-${var.loc}-${terraform.workspace}-lb-min"
   certificate_name = "acm-${var.short}-${var.loc}-${terraform.workspace}-min-001"
 }
 
@@ -103,8 +109,7 @@ module "vpc" {
   }
 }
 
-# Port 80 is open so that the redirect to HTTPS can be reached. Nothing is let out, because the load
-# balancer has nothing to send to.
+# Port 80 is open so that the redirect to HTTPS can be reached. The one way out is to the application.
 module "security_group" {
   source  = "libre-devops/security-group/aws"
   version = "~> 6.0"
@@ -118,15 +123,28 @@ module "security_group" {
         https = { cidr_ipv4 = module.vpc.cidr_blocks[local.vpc_name], port = 443, description = "HTTPS from the VPC" }
         http  = { cidr_ipv4 = module.vpc.cidr_blocks[local.vpc_name], port = 80, description = "HTTP from the VPC, for the redirect" }
       }
+
+      egress = {
+        application = { cidr_ipv4 = module.vpc.cidr_blocks[local.vpc_name], port = 8080, description = "HTTP to the application" }
+      }
     }
   }
 }
 
-# Minimal call: an internal load balancer that answers HTTPS itself. The module adds the listener on
-# port 80 that redirects to it. The environment comes from the Terraform workspace
+# Minimal call: an internal load balancer that sends what it gets to an application. The module adds the
+# listener on port 80 that redirects to HTTPS. The environment comes from the Terraform workspace
 # (terraform.workspace), not a variable.
 module "lb" {
   source = "../../"
+
+  # No targets here: an Auto Scaling group or an Amazon ECS service registers its own.
+  target_groups = {
+    (local.app_name) = {
+      target_type = "ip"
+      port        = 8080
+      vpc_id      = module.vpc.ids[local.vpc_name]
+    }
+  }
 
   load_balancers = {
     "alb-${var.short}-${var.loc}-${terraform.workspace}-min-001" = {
@@ -136,7 +154,7 @@ module "lb" {
       listeners = {
         https = {
           certificate_arn = module.acm.arns[local.certificate_name]
-          fixed_response  = { status_code = "200", message_body = "Hello from the load balancer" }
+          forward         = { target_group = local.app_name }
         }
       }
     }
@@ -191,4 +209,6 @@ module "lb" {
 | ---- | ----------- |
 | <a name="output_arn_suffixes"></a> [arn\_suffixes](#output\_arn\_suffixes) | Map of load balancer name to the end of its ARN, which has no account id in it. |
 | <a name="output_dns_names"></a> [dns\_names](#output\_dns\_names) | Map of load balancer name to DNS name. |
+| <a name="output_target_group_names"></a> [target\_group\_names](#output\_target\_group\_names) | Map of target group name to the name AWS has for it. |
+| <a name="output_urls"></a> [urls](#output\_urls) | Map of `<load balancer>/<listener>` to where it answers, from inside the VPC. |
 <!-- END_TF_DOCS -->

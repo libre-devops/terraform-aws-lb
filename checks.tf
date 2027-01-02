@@ -18,11 +18,14 @@ check "load_balancers_are_internal" {
 }
 
 # A redirect to HTTPS is the one use of plain HTTP that sends nothing on. UDP and TCP go through as
-# they came.
+# they came. TCP is all that AWS takes in front of an application load balancer, whose own listener says
+# whether it is TLS, so that is left out.
+# https://docs.aws.amazon.com/elasticloadbalancing/latest/network/application-load-balancer-target.html
 check "listeners_use_tls" {
   assert {
     condition = alltrue([
       for l in values(local.listeners) : l.protocol == null ? true : !contains(["TCP", "UDP", "TCP_UDP"], l.protocol) && (l.protocol != "HTTP" || try(l.redirect.protocol, "") == "HTTPS")
+      if try(var.target_groups[l.forward.target_group].target_type, "") != "alb"
     ])
     error_message = "A listener takes plain HTTP and does not redirect to HTTPS, or takes TCP or UDP and does not know whether the traffic is encrypted. Fine for a protocol that has TLS of its own, or none."
   }
@@ -47,11 +50,16 @@ check "invalid_headers_are_dropped" {
   }
 }
 
-# Without them nobody can say who called, or what for.
+# Without them nobody can say who called, or what for. AWS logs only the TLS listeners of a network load
+# balancer, so one that has none has nothing to log.
+# https://docs.aws.amazon.com/elasticloadbalancing/latest/network/enable-access-logs.html
 check "access_logs_are_on" {
   assert {
-    condition     = alltrue([for lb in values(var.load_balancers) : try(lb.access_logs.enabled, false) if lb.load_balancer_type != "gateway"])
-    error_message = "A load balancer has no access_logs, so there is no record of its requests. Give it a bucket whose policy lets Elastic Load Balancing write to it."
+    condition = alltrue([
+      for lb in values(var.load_balancers) : try(lb.access_logs.enabled, false)
+      if lb.load_balancer_type == "application" || lb.load_balancer_type == "network" && anytrue([for l in values(lb.listeners) : coalesce(l.protocol, "TLS") == "TLS"])
+    ])
+    error_message = "A load balancer has no access_logs, so there is no record of its requests. Give it a bucket whose policy has the statements of the output log_bucket_policy_statements."
   }
 }
 
@@ -70,4 +78,19 @@ check "network_load_balancers_have_security_groups" {
     condition     = alltrue([for lb in values(var.load_balancers) : length(lb.security_groups) > 0 if lb.load_balancer_type == "network"])
     error_message = "A network load balancer has no security_groups, so it lets every client through, and one cannot be added later without a new load balancer."
   }
+}
+
+# AWS does not register a function that the group may not invoke, which stops an apply halfway. Terraform
+# cannot see a permission that was made elsewhere.
+check "lambda_targets_may_be_invoked" {
+  assert {
+    condition     = length(local.lambda_groups_without_permission) == 0
+    error_message = "The target of these groups is a Lambda function that the module gives no permission for: ${join(", ", local.lambda_groups_without_permission)}. Set lambda_permission = true on each. Fine when the permission is made elsewhere."
+  }
+}
+
+locals {
+  lambda_groups_without_permission = [
+    for name, group in var.target_groups : name if group.target_type == "lambda" && length(group.targets) > 0 && !group.lambda_permission
+  ]
 }

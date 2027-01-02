@@ -1,8 +1,9 @@
 locals {
   region = lookup(var.regions, var.loc, "eu-west-2")
 
-  vpc_name         = "vpc-${var.short}-${var.loc}-${terraform.workspace}-001"
-  group_name       = "secgrp-${var.short}-${var.loc}-${terraform.workspace}-001"
+  app_name         = "tg-${var.short}-${var.loc}-${terraform.workspace}-min-001"
+  vpc_name         = "vpc-${var.short}-${var.loc}-${terraform.workspace}-lb-min"
+  group_name       = "secgrp-${var.short}-${var.loc}-${terraform.workspace}-lb-min"
   certificate_name = "acm-${var.short}-${var.loc}-${terraform.workspace}-min-001"
 }
 
@@ -70,8 +71,7 @@ module "vpc" {
   }
 }
 
-# Port 80 is open so that the redirect to HTTPS can be reached. Nothing is let out, because the load
-# balancer has nothing to send to.
+# Port 80 is open so that the redirect to HTTPS can be reached. The one way out is to the application.
 module "security_group" {
   source  = "libre-devops/security-group/aws"
   version = "~> 6.0"
@@ -85,15 +85,28 @@ module "security_group" {
         https = { cidr_ipv4 = module.vpc.cidr_blocks[local.vpc_name], port = 443, description = "HTTPS from the VPC" }
         http  = { cidr_ipv4 = module.vpc.cidr_blocks[local.vpc_name], port = 80, description = "HTTP from the VPC, for the redirect" }
       }
+
+      egress = {
+        application = { cidr_ipv4 = module.vpc.cidr_blocks[local.vpc_name], port = 8080, description = "HTTP to the application" }
+      }
     }
   }
 }
 
-# Minimal call: an internal load balancer that answers HTTPS itself. The module adds the listener on
-# port 80 that redirects to it. The environment comes from the Terraform workspace
+# Minimal call: an internal load balancer that sends what it gets to an application. The module adds the
+# listener on port 80 that redirects to HTTPS. The environment comes from the Terraform workspace
 # (terraform.workspace), not a variable.
 module "lb" {
   source = "../../"
+
+  # No targets here: an Auto Scaling group or an Amazon ECS service registers its own.
+  target_groups = {
+    (local.app_name) = {
+      target_type = "ip"
+      port        = 8080
+      vpc_id      = module.vpc.ids[local.vpc_name]
+    }
+  }
 
   load_balancers = {
     "alb-${var.short}-${var.loc}-${terraform.workspace}-min-001" = {
@@ -103,7 +116,7 @@ module "lb" {
       listeners = {
         https = {
           certificate_arn = module.acm.arns[local.certificate_name]
-          fixed_response  = { status_code = "200", message_body = "Hello from the load balancer" }
+          forward         = { target_group = local.app_name }
         }
       }
     }

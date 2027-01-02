@@ -1,6 +1,17 @@
 # Load balancers and target groups keyed by name, with the listeners and the rules of each load
 # balancer and the targets of each group nested in them. A load balancer is internal, a listener
-# takes TLS 1.2 and 1.3 only, and plain HTTP is a redirect to HTTPS, unless you say otherwise.
+# takes TLS 1.2 and 1.3 only, and plain HTTP is a redirect to HTTPS, unless you say otherwise. The
+# module also makes the permission that a target group needs on a Lambda function, and writes the
+# statements that a log bucket's policy needs.
+
+# The partition and the Region are in the provider already. The account id is asked of AWS.
+data "aws_partition" "current" {}
+
+data "aws_region" "current" {
+  region = var.region
+}
+
+data "aws_caller_identity" "current" {}
 
 locals {
   # TLS 1.3 and 1.2 only, with post-quantum key exchange for the clients that offer it.
@@ -58,6 +69,15 @@ locals {
       for name, rule in l.rules : "${listener_key}/${name}" => merge(rule, { listener = listener_key, name = name })
     }
   ]...)
+
+  # Where each listener answers. A client knows the port of HTTPS and HTTP, and has to be told any other.
+  # An underscore cannot be in the scheme of a URL, so TCP_UDP is tcp+udp.
+  urls = {
+    for key, l in local.listeners : key => join("", [
+      replace(lower(l.protocol), "_", "+"), "://", aws_lb.this[l.load_balancer].dns_name,
+      contains(["HTTPS:443", "HTTP:80"], "${l.protocol}:${l.port}") ? "" : ":${l.port}",
+    ]) if var.load_balancers[l.load_balancer].load_balancer_type != "gateway"
+  }
 
   # The actions of each listener and rule in the order they run: at most one that checks who is
   # calling, then the one that answers. The test on authenticate_oidc reads an argument that always
@@ -133,6 +153,98 @@ locals {
     )
   }
 }
+
+# --- The policy of a log bucket -----------------------------------------------------------------------
+
+# Nothing here may use aws_lb.this or wait_for: a bucket has to have its policy before a load balancer
+# can be told to log to it.
+locals {
+  partition  = data.aws_partition.current.partition
+  region     = data.aws_region.current.region
+  account_id = data.aws_caller_identity.current.account_id
+
+  # Every log that is on, with who writes it. A network load balancer's logs come from CloudWatch Logs
+  # and not from Elastic Load Balancing, and it has access logs only. A customer-owned address pool
+  # means that an application load balancer is on an Outpost, which has a log delivery service of its own.
+  logs = flatten([
+    for name, lb in var.load_balancers : [
+      for kind, log in { access = lb.access_logs, connection = lb.connection_logs, health-check = lb.health_check_logs } : {
+        load_balancer           = name
+        bucket                  = log.bucket
+        folder                  = "${log.prefix == null ? "" : "${log.prefix}/"}AWSLogs/${local.account_id}/*"
+        writer                  = lb.load_balancer_type == "network" ? "network" : lb.customer_owned_ipv4_pool != null ? "outpost" : kind == "access" ? "access" : "other"
+      } if try(log.enabled, false) && (lb.load_balancer_type == "application" || lb.load_balancer_type == "network" && kind == "access")
+    ]
+  ])
+
+  # Who may write each kind of log, and on what condition. Each condition is the documented one:
+  # aws:SourceArn is for access logs only, and the others are held to this account by the folder.
+  # https://docs.aws.amazon.com/elasticloadbalancing/latest/application/enable-access-logging.html
+  # https://docs.aws.amazon.com/elasticloadbalancing/latest/application/enable-connection-logging.html
+  # https://docs.aws.amazon.com/elasticloadbalancing/latest/application/enable-health-check-logging.html
+  # https://docs.aws.amazon.com/elasticloadbalancing/latest/network/enable-access-logs.html
+  log_delivery_source = [
+    { test = "StringEquals", variable = "aws:SourceAccount", values = [local.account_id] },
+    { test = "ArnLike", variable = "aws:SourceArn", values = ["arn:${local.partition}:logs:${local.region}:${local.account_id}:*"] },
+  ]
+  log_writers = [
+    {
+      writer     = "access"
+      sid        = "LoadBalancerAccessLogs"
+      action     = "s3:PutObject"
+      service    = "logdelivery.elasticloadbalancing.amazonaws.com"
+      conditions = [{ test = "ArnLike", variable = "aws:SourceArn", values = ["arn:${local.partition}:elasticloadbalancing:${local.region}:${local.account_id}:loadbalancer/*"] }]
+    },
+    {
+      writer     = "other"
+      sid        = "LoadBalancerOtherLogs"
+      action     = "s3:PutObject"
+      service    = "logdelivery.elasticloadbalancing.amazonaws.com"
+      conditions = []
+    },
+    {
+      writer     = "outpost"
+      sid        = "LoadBalancerOutpostLogs"
+      action     = "s3:PutObject"
+      service    = "logdelivery.elb.amazonaws.com"
+      conditions = [{ test = "StringEquals", variable = "s3:x-amz-acl", values = ["bucket-owner-full-control"] }]
+    },
+    {
+      writer     = "network"
+      sid        = "NetworkLoadBalancerLogs"
+      action     = "s3:PutObject"
+      service    = "delivery.logs.amazonaws.com"
+      conditions = concat(local.log_delivery_source, [{ test = "StringEquals", variable = "s3:x-amz-acl", values = ["bucket-owner-full-control"] }])
+    },
+    {
+      writer     = "network"
+      sid        = "NetworkLoadBalancerAclCheck"
+      action     = "s3:GetBucketAcl"
+      service    = "delivery.logs.amazonaws.com"
+      conditions = local.log_delivery_source
+    },
+  ]
+
+  # One statement for each kind of writer, whatever the number of load balancers, because a bucket policy
+  # has a size limit. The end of each Sid comes from the names of the load balancers, so that the
+  # statements of two calls fit in one policy.
+  log_bucket_policy_statements = {
+    for bucket in distinct(local.logs[*].bucket) : bucket => [
+      for w in local.log_writers : {
+        sid        = "${w.sid}${substr(sha256(join("/", [for log in local.logs : log.load_balancer if log.bucket == bucket && log.writer == w.writer])), 0, 8)}"
+        effect     = "Allow"
+        actions    = [w.action]
+        principals = [{ type = "Service", identifiers = [w.service] }]
+        conditions = w.conditions
+        resources = w.action == "s3:GetBucketAcl" ? ["arn:${local.partition}:s3:::${bucket}"] : distinct([
+          for log in local.logs : "arn:${local.partition}:s3:::${bucket}/${log.folder}" if log.bucket == bucket && log.writer == w.writer
+        ])
+      } if contains([for log in local.logs : log.writer if log.bucket == bucket], w.writer)
+    ]
+  }
+}
+
+# --- Target groups ------------------------------------------------------------------------------------
 
 resource "aws_lb_target_group" "this" {
   for_each = var.target_groups
@@ -241,6 +353,36 @@ resource "aws_lb_target_group" "this" {
   }
 }
 
+# Lets this target group, and nothing else, invoke the function that is its target. The provider splits
+# the ARN of a version or an alias when it reads the permission back, and would replace the permission at
+# every plan. So it is split here: the function's own ARN is the first seven parts, and the version or the
+# alias is the eighth. A function and its target group are always in one account.
+# https://docs.aws.amazon.com/elasticloadbalancing/latest/application/lambda-functions.html
+resource "aws_lambda_permission" "this" {
+  for_each = { for key, target in local.targets : key => target if var.target_groups[target.target_group].lambda_permission }
+
+  region = var.region
+
+  # The names are cut to fit in 100 characters, and the end of a hash keeps the id unique.
+  statement_id = join("-", [
+    substr(replace(each.key, "/[^0-9A-Za-z_-]/", "-"), 0, 91),
+    substr(sha256(each.key), 0, 8)
+  ])
+
+  action         = "lambda:InvokeFunction"
+  function_name  = join(":", slice(split(":", each.value.target_id), 0, 7))
+  qualifier      = try(split(":", each.value.target_id)[7], null)
+  principal      = "elasticloadbalancing.amazonaws.com"
+  source_arn     = aws_lb_target_group.this[each.value.target_group].arn
+  source_account = split(":", each.value.target_id)[4]
+
+  timeouts {
+    create = var.target_groups[each.value.target_group].lambda_permission_timeouts.create
+    read   = var.target_groups[each.value.target_group].lambda_permission_timeouts.read
+    delete = var.target_groups[each.value.target_group].lambda_permission_timeouts.delete
+  }
+}
+
 resource "aws_lb_target_group_attachment" "this" {
   for_each = local.targets
 
@@ -251,7 +393,12 @@ resource "aws_lb_target_group_attachment" "this" {
   port              = each.value.port
   availability_zone = each.value.availability_zone
   quic_server_id    = each.value.quic_server_id
+
+  # AWS does not register a function that the group may not invoke yet.
+  depends_on = [aws_lambda_permission.this]
 }
+
+# --- Load balancers -----------------------------------------------------------------------------------
 
 resource "aws_lb" "this" {
   for_each = var.load_balancers
@@ -354,6 +501,9 @@ resource "aws_lb" "this" {
     update = each.value.timeouts.update
     delete = each.value.timeouts.delete
   }
+
+  # AWS refuses a log bucket whose policy does not let it write yet.
+  depends_on = [var.wait_for]
 }
 
 # A listener and a rule have no name in AWS, so the key of each is its Name tag.

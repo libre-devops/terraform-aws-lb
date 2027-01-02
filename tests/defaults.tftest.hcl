@@ -3,10 +3,26 @@
 #   terraform init -backend=false && terraform test
 
 mock_provider "aws" {
+  mock_data "aws_partition" {
+    defaults = { partition = "aws" }
+  }
+  mock_data "aws_region" {
+    defaults = { region = "eu-west-2" }
+  }
+  mock_data "aws_caller_identity" {
+    defaults = { account_id = "111122223333" }
+  }
+
   # The provider checks that an ARN looks like one, so what is passed on by reference has to.
   mock_resource "aws_lb" {
     defaults = {
-      arn = "arn:aws:elasticloadbalancing:eu-west-2:111122223333:loadbalancer/app/alb-ldo-euw2-tst-001/0123456789abcdef"
+      arn      = "arn:aws:elasticloadbalancing:eu-west-2:111122223333:loadbalancer/app/alb-ldo-euw2-tst-001/0123456789abcdef"
+      dns_name = "internal-alb-ldo-euw2-tst-001-1234567890.eu-west-2.elb.amazonaws.com"
+    }
+  }
+  mock_resource "aws_lambda_function" {
+    defaults = {
+      arn = "arn:aws:lambda:eu-west-2:111122223333:function:lambda-ldo-euw2-tst-001"
     }
   }
   mock_resource "aws_lb_listener" {
@@ -1132,6 +1148,329 @@ run "outputs" {
   }
 }
 
+# Applied with the mocked provider, so that the DNS names exist.
+run "urls_come_from_the_protocol_and_the_port" {
+  command = apply
+
+  variables {
+    target_groups = {
+      "tg-ldo-euw2-tst-001" = { protocol = "TCP", port = 5432, vpc_id = "vpc-0123456789abcdef0" }
+      "tg-ldo-euw2-tst-002" = { protocol = "TCP_UDP", port = 53, vpc_id = "vpc-0123456789abcdef0" }
+      "tg-ldo-euw2-tst-003" = { protocol = "GENEVE", port = 6081, vpc_id = "vpc-0123456789abcdef0" }
+    }
+    load_balancers = {
+      "alb-ldo-euw2-tst-001" = {
+        subnets         = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
+        security_groups = ["sg-0123456789abcdef0"]
+        listeners = {
+          https = { certificate_arn = "arn:aws:acm:eu-west-2:111122223333:certificate/00000000-0000-0000-0000-000000000000", fixed_response = { status_code = "200" } }
+          admin = { certificate_arn = "arn:aws:acm:eu-west-2:111122223333:certificate/00000000-0000-0000-0000-000000000000", port = 8443, fixed_response = { status_code = "200" } }
+          other = { protocol = "HTTP", port = 443 + 1, redirect = {} }
+        }
+      }
+      "nlb-ldo-euw2-tst-001" = {
+        load_balancer_type = "network"
+        subnets            = ["subnet-0123456789abcdef0"]
+        security_groups    = ["sg-0123456789abcdef0"]
+        listeners = {
+          tls      = { certificate_arn = "arn:aws:acm:eu-west-2:111122223333:certificate/00000000-0000-0000-0000-000000000000", forward = { target_group = "tg-ldo-euw2-tst-001" } }
+          database = { protocol = "TCP", port = 5432, forward = { target_group = "tg-ldo-euw2-tst-001" } }
+          dns      = { protocol = "TCP_UDP", port = 53, forward = { target_group = "tg-ldo-euw2-tst-002" } }
+        }
+      }
+      "gwlb-ldo-euw2-tst-001" = {
+        load_balancer_type = "gateway"
+        subnets            = ["subnet-0123456789abcdef0"]
+        listeners          = { all = { forward = { target_group = "tg-ldo-euw2-tst-003" } } }
+      }
+    }
+  }
+
+  assert {
+    condition = output.urls == {
+      "alb-ldo-euw2-tst-001/admin"         = "https://internal-alb-ldo-euw2-tst-001-1234567890.eu-west-2.elb.amazonaws.com:8443"
+      "alb-ldo-euw2-tst-001/http-redirect" = "http://internal-alb-ldo-euw2-tst-001-1234567890.eu-west-2.elb.amazonaws.com"
+      "alb-ldo-euw2-tst-001/https"         = "https://internal-alb-ldo-euw2-tst-001-1234567890.eu-west-2.elb.amazonaws.com"
+      "alb-ldo-euw2-tst-001/other"         = "http://internal-alb-ldo-euw2-tst-001-1234567890.eu-west-2.elb.amazonaws.com:444"
+      "nlb-ldo-euw2-tst-001/database"      = "tcp://internal-alb-ldo-euw2-tst-001-1234567890.eu-west-2.elb.amazonaws.com:5432"
+      "nlb-ldo-euw2-tst-001/dns"           = "tcp+udp://internal-alb-ldo-euw2-tst-001-1234567890.eu-west-2.elb.amazonaws.com:53"
+      "nlb-ldo-euw2-tst-001/tls"           = "tls://internal-alb-ldo-euw2-tst-001-1234567890.eu-west-2.elb.amazonaws.com:443"
+    }
+    error_message = "A URL should have the listener's protocol, and its port unless a client knows it. A gateway load balancer has none."
+  }
+
+  assert {
+    condition = (
+      toset(keys(output.listeners)) == toset(keys(aws_lb_listener.this)) && output.listeners["alb-ldo-euw2-tst-001/admin"].port == 8443 && output.listeners["alb-ldo-euw2-tst-001/admin"].protocol == "HTTPS" &&
+      output.listeners["alb-ldo-euw2-tst-001/admin"].load_balancer_arn == aws_lb.this["alb-ldo-euw2-tst-001"].arn && output.listeners["alb-ldo-euw2-tst-001/admin"].arn == aws_lb_listener.this["alb-ldo-euw2-tst-001/admin"].arn
+    )
+    error_message = "The listeners output should say what each listener is and which load balancer it belongs to."
+  }
+
+  expect_failures = [check.access_logs_are_on, check.deletion_protection_is_on, check.listeners_use_tls]
+}
+
+# A plan, so this also proves that the statements are known before a load balancer is there. They are
+# compared as JSON, because a list and a tuple of the same things are not equal to Terraform.
+run "log_bucket_statements_of_an_application_load_balancer" {
+  command = plan
+
+  variables {
+    load_balancers = {
+      "alb-ldo-euw2-tst-001" = {
+        subnets                    = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
+        security_groups            = ["sg-0123456789abcdef0"]
+        enable_deletion_protection = true
+        access_logs                = { bucket = "s3-ldo-euw2-tst-logs", prefix = "access" }
+        connection_logs            = { bucket = "s3-ldo-euw2-tst-logs", prefix = "connection" }
+        health_check_logs          = { bucket = "s3-ldo-euw2-tst-other" }
+      }
+      # In the same folder, so it adds nothing to the first statement.
+      "alb-ldo-euw2-tst-002" = {
+        subnets                    = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
+        security_groups            = ["sg-0123456789abcdef0"]
+        enable_deletion_protection = true
+        access_logs                = { bucket = "s3-ldo-euw2-tst-logs", prefix = "access" }
+        connection_logs            = { bucket = "s3-ldo-euw2-tst-logs", prefix = "off", enabled = false }
+      }
+    }
+  }
+
+  assert {
+    condition = jsonencode(output.log_bucket_policy_statements["s3-ldo-euw2-tst-logs"]) == jsonencode([
+      {
+        actions    = ["s3:PutObject"]
+        conditions = [{ test = "ArnLike", values = ["arn:aws:elasticloadbalancing:eu-west-2:111122223333:loadbalancer/*"], variable = "aws:SourceArn" }]
+        effect     = "Allow"
+        principals = [{ identifiers = ["logdelivery.elasticloadbalancing.amazonaws.com"], type = "Service" }]
+        resources  = ["arn:aws:s3:::s3-ldo-euw2-tst-logs/access/AWSLogs/111122223333/*"]
+        sid        = "LoadBalancerAccessLogs${substr(sha256("alb-ldo-euw2-tst-001/alb-ldo-euw2-tst-002"), 0, 8)}"
+      },
+      {
+        actions    = ["s3:PutObject"]
+        conditions = []
+        effect     = "Allow"
+        principals = [{ identifiers = ["logdelivery.elasticloadbalancing.amazonaws.com"], type = "Service" }]
+        resources  = ["arn:aws:s3:::s3-ldo-euw2-tst-logs/connection/AWSLogs/111122223333/*"]
+        sid        = "LoadBalancerOtherLogs${substr(sha256("alb-ldo-euw2-tst-001"), 0, 8)}"
+      },
+    ])
+    error_message = "A bucket should let Elastic Load Balancing write under this account's folder in each prefix that is in use, and nothing else."
+  }
+
+  assert {
+    condition = (
+      toset(keys(output.log_bucket_policy_statements)) == toset(["s3-ldo-euw2-tst-logs", "s3-ldo-euw2-tst-other"]) &&
+      jsonencode(output.log_bucket_policy_statements["s3-ldo-euw2-tst-other"][*].resources) == jsonencode([["arn:aws:s3:::s3-ldo-euw2-tst-other/AWSLogs/111122223333/*"]])
+    )
+    error_message = "Each bucket should have its own statements, and a log without a prefix should be at the top of the bucket."
+  }
+}
+
+run "log_bucket_statements_of_a_network_load_balancer" {
+  command = plan
+
+  variables {
+    target_groups = {}
+    load_balancers = {
+      "nlb-ldo-euw2-tst-001" = {
+        load_balancer_type         = "network"
+        subnets                    = ["subnet-0123456789abcdef0"]
+        security_groups            = ["sg-0123456789abcdef0"]
+        enable_deletion_protection = true
+        access_logs                = { bucket = "s3-ldo-euw2-tst-logs", prefix = "network" }
+      }
+    }
+  }
+
+  assert {
+    condition = jsonencode(output.log_bucket_policy_statements) == jsonencode({
+      "s3-ldo-euw2-tst-logs" = [
+        {
+          actions = ["s3:PutObject"]
+          conditions = [
+            { test = "StringEquals", values = ["111122223333"], variable = "aws:SourceAccount" },
+            { test = "ArnLike", values = ["arn:aws:logs:eu-west-2:111122223333:*"], variable = "aws:SourceArn" },
+            { test = "StringEquals", values = ["bucket-owner-full-control"], variable = "s3:x-amz-acl" },
+          ]
+          effect     = "Allow"
+          principals = [{ identifiers = ["delivery.logs.amazonaws.com"], type = "Service" }]
+          resources  = ["arn:aws:s3:::s3-ldo-euw2-tst-logs/network/AWSLogs/111122223333/*"]
+          sid        = "NetworkLoadBalancerLogs${substr(sha256("nlb-ldo-euw2-tst-001"), 0, 8)}"
+        },
+        {
+          actions = ["s3:GetBucketAcl"]
+          conditions = [
+            { test = "StringEquals", values = ["111122223333"], variable = "aws:SourceAccount" },
+            { test = "ArnLike", values = ["arn:aws:logs:eu-west-2:111122223333:*"], variable = "aws:SourceArn" },
+          ]
+          effect     = "Allow"
+          principals = [{ identifiers = ["delivery.logs.amazonaws.com"], type = "Service" }]
+          resources  = ["arn:aws:s3:::s3-ldo-euw2-tst-logs"]
+          sid        = "NetworkLoadBalancerAclCheck${substr(sha256("nlb-ldo-euw2-tst-001"), 0, 8)}"
+        },
+      ]
+    })
+    error_message = "A bucket should let CloudWatch Logs bring the logs of this account and Region, and read the bucket's ACL."
+  }
+}
+
+run "log_bucket_statements_on_an_outpost_and_without_logs" {
+  command = plan
+
+  variables {
+    target_groups = {}
+    load_balancers = {
+      "alb-ldo-euw2-tst-001" = {
+        subnets                    = ["subnet-0123456789abcdef0"]
+        customer_owned_ipv4_pool   = "ipv4pool-coip-0123456789abcdef0"
+        security_groups            = ["sg-0123456789abcdef0"]
+        enable_deletion_protection = true
+        access_logs                = { bucket = "s3-ldo-euw2-tst-logs" }
+      }
+      "alb-ldo-euw2-tst-002" = {
+        subnets                    = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
+        security_groups            = ["sg-0123456789abcdef0"]
+        enable_deletion_protection = true
+        access_logs                = { bucket = "s3-ldo-euw2-tst-off", enabled = false }
+      }
+    }
+  }
+
+  assert {
+    condition = jsonencode(output.log_bucket_policy_statements) == jsonencode({
+      "s3-ldo-euw2-tst-logs" = [{
+        actions    = ["s3:PutObject"]
+        conditions = [{ test = "StringEquals", values = ["bucket-owner-full-control"], variable = "s3:x-amz-acl" }]
+        effect     = "Allow"
+        principals = [{ identifiers = ["logdelivery.elb.amazonaws.com"], type = "Service" }]
+        resources  = ["arn:aws:s3:::s3-ldo-euw2-tst-logs/AWSLogs/111122223333/*"]
+        sid        = "LoadBalancerOutpostLogs${substr(sha256("alb-ldo-euw2-tst-001"), 0, 8)}"
+      }]
+    })
+    error_message = "A load balancer on an Outpost should have its own log delivery service, and logs that are off should need nothing."
+  }
+
+  expect_failures = [check.access_logs_are_on]
+}
+
+# Applied with the mocked provider, so that the ARN of the target group exists.
+run "lambda_permission_is_for_the_target_group_only" {
+  command = apply
+
+  variables {
+    target_groups = {
+      "tg-ldo-euw2-tst-001" = {
+        target_type       = "lambda"
+        lambda_permission = true
+        targets           = { app = { target_id = "arn:aws:lambda:eu-west-2:111122223333:function:lambda-ldo-euw2-tst-001" } }
+      }
+    }
+  }
+
+  assert {
+    condition = (
+      toset(keys(aws_lambda_permission.this)) == toset(["tg-ldo-euw2-tst-001/app"]) && aws_lambda_permission.this["tg-ldo-euw2-tst-001/app"].principal == "elasticloadbalancing.amazonaws.com" &&
+      aws_lambda_permission.this["tg-ldo-euw2-tst-001/app"].action == "lambda:InvokeFunction" && aws_lambda_permission.this["tg-ldo-euw2-tst-001/app"].source_arn == aws_lb_target_group.this["tg-ldo-euw2-tst-001"].arn &&
+      aws_lambda_permission.this["tg-ldo-euw2-tst-001/app"].source_account == "111122223333"
+    )
+    error_message = "The permission should let Elastic Load Balancing invoke the function for this target group of this account and nothing else."
+  }
+
+  assert {
+    condition     = aws_lambda_permission.this["tg-ldo-euw2-tst-001/app"].function_name == "arn:aws:lambda:eu-west-2:111122223333:function:lambda-ldo-euw2-tst-001" && aws_lambda_permission.this["tg-ldo-euw2-tst-001/app"].qualifier == null
+    error_message = "The permission should be on the function itself."
+  }
+
+  assert {
+    condition     = aws_lambda_permission.this["tg-ldo-euw2-tst-001/app"].statement_id == "tg-ldo-euw2-tst-001-app-${substr(sha256("tg-ldo-euw2-tst-001/app"), 0, 8)}"
+    error_message = "The statement id should come from the names of the target group and the target, with the end of a hash."
+  }
+
+  assert {
+    condition     = aws_lb_target_group_attachment.this["tg-ldo-euw2-tst-001/app"].target_id == "arn:aws:lambda:eu-west-2:111122223333:function:lambda-ldo-euw2-tst-001"
+    error_message = "The function should be the target of its group."
+  }
+}
+
+run "lambda_permission_on_an_alias_and_a_long_name" {
+  command = plan
+
+  variables {
+    region = "eu-west-1"
+    target_groups = {
+      "tg-ldo-euw2-tst-001" = {
+        target_type                = "lambda"
+        lambda_permission          = true
+        lambda_permission_timeouts = { create = "5m", read = "2m", delete = "3m" }
+        targets                    = { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccccccccccccccc" = { target_id = "arn:aws:lambda:eu-west-1:111122223333:function:lambda-ldo-euw1-tst-001:live" } }
+      }
+    }
+  }
+
+  assert {
+    condition     = one(values(aws_lambda_permission.this)).function_name == "arn:aws:lambda:eu-west-1:111122223333:function:lambda-ldo-euw1-tst-001" && one(values(aws_lambda_permission.this)).qualifier == "live" && one(values(aws_lambda_permission.this)).region == "eu-west-1"
+    error_message = "The ARN of an alias should be split into the function and the qualifier, in the module's Region."
+  }
+
+  assert {
+    condition     = one(values(aws_lb_target_group_attachment.this)).target_id == "arn:aws:lambda:eu-west-1:111122223333:function:lambda-ldo-euw1-tst-001:live"
+    error_message = "The target should keep the whole ARN."
+  }
+
+  assert {
+    condition     = can(regex("^[0-9A-Za-z_-]{1,100}$", one(values(aws_lambda_permission.this)).statement_id))
+    error_message = "A statement id should fit in 100 characters that Lambda takes."
+  }
+
+  assert {
+    condition     = one(values(aws_lambda_permission.this)).timeouts.create == "5m" && one(values(aws_lambda_permission.this)).timeouts.read == "2m" && one(values(aws_lambda_permission.this)).timeouts.delete == "3m"
+    error_message = "The timeouts of the permission should be passed on."
+  }
+}
+
+run "warns_when_a_function_may_not_be_invoked" {
+  command = plan
+
+  variables {
+    target_groups = {
+      "tg-ldo-euw2-tst-001" = {
+        target_type = "lambda"
+        targets     = { app = { target_id = "arn:aws:lambda:eu-west-2:111122223333:function:lambda-ldo-euw2-tst-001" } }
+      }
+      # Nothing to invoke yet, so nothing to warn about.
+      "tg-ldo-euw2-tst-002" = { target_type = "lambda" }
+    }
+  }
+
+  assert {
+    condition     = length(aws_lambda_permission.this) == 0 && toset(local.lambda_groups_without_permission) == toset(["tg-ldo-euw2-tst-001"])
+    error_message = "A function should have a permission only when lambda_permission is true, and the warning should name its group."
+  }
+
+  expect_failures = [check.lambda_targets_may_be_invoked]
+}
+
+# The log bucket, the function and both load balancers are made in one run. It fails at its own plan if
+# there is a cycle, or if the module has to know an ARN to decide what it makes.
+run "made_in_the_same_apply" {
+  command = apply
+
+  module {
+    source = "./tests/one_apply"
+  }
+
+  assert {
+    condition     = output.bucket_statements[*].actions == tolist([tolist(["s3:PutObject"]), tolist(["s3:PutObject"]), tolist(["s3:GetBucketAcl"])]) && length(distinct(output.bucket_statements[*].sid)) == 3
+    error_message = "The statements of two calls should fit policy_statements of the bucket module, each with a Sid of its own."
+  }
+
+  assert {
+    condition     = output.listeners["alb-ldo-euw2-tst-001/https"].load_balancer_arn == output.alb_arn && length(output.urls) == 3
+    error_message = "An application load balancer should be the target of a network one by way of its listener."
+  }
+}
+
 run "references_known_only_after_apply" {
   command = apply
 
@@ -1147,6 +1486,11 @@ run "references_known_only_after_apply" {
   assert {
     condition     = toset(keys(output.listener_arns)) == toset(["alb-ldo-euw2-tst-001/https", "alb-ldo-euw2-tst-001/http-redirect"]) && toset(keys(output.listener_rule_arns)) == toset(["alb-ldo-euw2-tst-001/https/old"])
     error_message = "A load balancer should take subnets, a security group, certificates, a user pool and a target group made in the same run."
+  }
+
+  assert {
+    condition     = toset(keys(output.log_bucket_policy_statements)) == toset(output.log_buckets) && length(output.log_buckets) == 2
+    error_message = "A load balancer should take log buckets whose names are not known at plan."
   }
 }
 
@@ -1331,6 +1675,67 @@ run "warns_when_access_logs_are_switched_off" {
   }
 
   expect_failures = [check.access_logs_are_on]
+}
+
+run "warns_when_a_network_load_balancer_with_tls_has_no_access_logs" {
+  command = plan
+
+  variables {
+    target_groups = { "tg-ldo-euw2-tst-001" = { protocol = "TCP", port = 5432, vpc_id = "vpc-0123456789abcdef0" } }
+    load_balancers = {
+      "nlb-ldo-euw2-tst-001" = {
+        load_balancer_type         = "network"
+        subnets                    = ["subnet-0123456789abcdef0"]
+        security_groups            = ["sg-0123456789abcdef0"]
+        enable_deletion_protection = true
+        listeners                  = { tls = { certificate_arn = "arn:aws:acm:eu-west-2:111122223333:certificate/00000000-0000-0000-0000-000000000000", forward = { target_group = "tg-ldo-euw2-tst-001" } } }
+      }
+    }
+  }
+
+  expect_failures = [check.access_logs_are_on]
+}
+
+# TCP gets a warning of its own. AWS has nothing to log for it, so the logs get none.
+run "a_network_load_balancer_without_tls_has_nothing_to_log" {
+  command = plan
+
+  variables {
+    target_groups = { "tg-ldo-euw2-tst-001" = { protocol = "TCP", port = 5432, vpc_id = "vpc-0123456789abcdef0" } }
+    load_balancers = {
+      "nlb-ldo-euw2-tst-001" = {
+        load_balancer_type         = "network"
+        subnets                    = ["subnet-0123456789abcdef0"]
+        security_groups            = ["sg-0123456789abcdef0"]
+        enable_deletion_protection = true
+        listeners                  = { database = { protocol = "TCP", port = 5432, forward = { target_group = "tg-ldo-euw2-tst-001" } } }
+      }
+    }
+  }
+
+  expect_failures = [check.listeners_use_tls]
+}
+
+run "tcp_to_an_application_load_balancer_does_not_warn" {
+  command = plan
+
+  variables {
+    target_groups = { "tg-ldo-euw2-tst-001" = { target_type = "alb", protocol = "TCP", port = 443, vpc_id = "vpc-0123456789abcdef0" } }
+    load_balancers = {
+      "nlb-ldo-euw2-tst-001" = {
+        load_balancer_type         = "network"
+        subnets                    = ["subnet-0123456789abcdef0"]
+        security_groups            = ["sg-0123456789abcdef0"]
+        enable_deletion_protection = true
+        listeners                  = { https = { protocol = "TCP", forward = { target_group = "tg-ldo-euw2-tst-001" } } }
+      }
+    }
+  }
+
+  assert {
+    condition     = aws_lb_listener.this["nlb-ldo-euw2-tst-001/https"].protocol == "TCP"
+    error_message = "A network load balancer should pass TCP to an application one without a warning."
+  }
 }
 
 run "warns_when_a_network_load_balancer_has_no_security_group" {
@@ -2326,6 +2731,28 @@ run "refuses_a_target_port_out_of_range" {
 
   variables {
     target_groups  = { "tg-ldo-euw2-tst-001" = { port = 80, vpc_id = "vpc-0123456789abcdef0", targets = { a = { target_id = "i-0123456789abcdef0", port = 0 } } } }
+    load_balancers = {}
+  }
+
+  expect_failures = [var.target_groups]
+}
+
+run "refuses_a_lambda_permission_on_an_instance_group" {
+  command = plan
+
+  variables {
+    target_groups  = { "tg-ldo-euw2-tst-001" = { port = 80, vpc_id = "vpc-0123456789abcdef0", lambda_permission = true } }
+    load_balancers = {}
+  }
+
+  expect_failures = [var.target_groups]
+}
+
+run "refuses_a_lambda_permission_for_something_else" {
+  command = plan
+
+  variables {
+    target_groups  = { "tg-ldo-euw2-tst-001" = { target_type = "lambda", lambda_permission = true, targets = { a = { target_id = "lambda-ldo-euw2-tst-001" } } } }
     load_balancers = {}
   }
 

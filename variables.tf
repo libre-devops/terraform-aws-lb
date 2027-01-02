@@ -55,8 +55,10 @@ variable "load_balancers" {
     forward action, and the load balancer has to be dualstack.
 
     LOGS: access_logs, connection_logs and health_check_logs each take the name of an S3 bucket and a
-    prefix. The bucket, and the policy that lets Elastic Load Balancing write to it, are yours. To
-    turn logs off again set enabled = false: taking the block out leaves them on.
+    prefix. A network load balancer has the first only. The bucket is yours, and the output
+    log_bucket_policy_statements is what its policy needs. For a bucket made in the same apply give its
+    plain name here, and its policy in wait_for. To turn logs off again set enabled = false: taking the
+    block out leaves them on.
 
     enable_cross_zone_load_balancing is true for an application load balancer, where it cannot be
     turned off, and false for the other two. enable_deletion_protection = true stops a delete until it
@@ -674,6 +676,10 @@ variable "target_groups" {
     given. availability_zone = all is for an address outside the VPC. Leave targets empty for a group
     that an Auto Scaling group or an Amazon ECS service fills.
 
+    lambda_permission = true is for target_type = lambda: it adds the permission that lets this group, and
+    nothing else, invoke the function in targets. An ARN that ends in a version or an alias gets the
+    permission on that version or alias. lambda_permission_timeouts sets the timeouts of that permission.
+
     stickiness keeps a client on one target: type is lb_cookie or app_cookie for HTTP and HTTPS, and
     source_ip for the others. It and target_group_health, target_health_state and target_failover stay
     as they were when the block is taken out, so set stickiness = { enabled = false } to turn it off.
@@ -742,6 +748,13 @@ variable "target_groups" {
       availability_zone = optional(string)
       quic_server_id    = optional(string)
     })), {})
+
+    lambda_permission = optional(bool, false)
+    lambda_permission_timeouts = optional(object({
+      create = optional(string)
+      read   = optional(string)
+      delete = optional(string)
+    }), {})
 
     tags = optional(map(string), {})
   }))
@@ -843,4 +856,26 @@ variable "target_groups" {
     condition     = alltrue(flatten([for group in values(var.target_groups) : [for target in values(group.targets) : target.port == null ? true : target.port >= 1 && target.port <= 65535 && floor(target.port) == target.port]]))
     error_message = "A target's port must be a whole number from 1 to 65535."
   }
+
+  validation {
+    condition     = alltrue([for group in values(var.target_groups) : !group.lambda_permission || group.target_type == "lambda"])
+    error_message = "lambda_permission = true is for a target group whose target is a function: set target_type = \"lambda\" beside it, or take it out."
+  }
+
+  validation {
+    condition = alltrue(flatten([
+      for group in values(var.target_groups) : [for target in values(group.targets) : can(regex("^arn:aws[a-z-]*:lambda:[a-z0-9-]+:[0-9]{12}:function:[^:]+(:[^:]+)?$", target.target_id))] if group.lambda_permission
+    ]))
+    error_message = "With lambda_permission = true, the target_id of a target must be the ARN of a Lambda function, or of a version or an alias of one."
+  }
+}
+
+variable "wait_for" {
+  description = <<-EOT
+    Anything that has to be there before the load balancers are made. AWS refuses access logs to a bucket
+    whose policy does not let it write, so this is the policies output of the bucket module. The value
+    itself is not used.
+  EOT
+  type        = any
+  default     = null
 }

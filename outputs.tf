@@ -28,9 +28,26 @@ output "listener_rule_arns" {
   value       = { for key, rule in aws_lb_listener_rule.this : key => rule.arn }
 }
 
+output "listeners" {
+  description = "Map of `<load balancer>/<listener>` to what the listener is: arn, load_balancer_arn, port and protocol. load_balancer_arn waits for the listener, which an application load balancer needs before it can be the target of a network one."
+  value = {
+    for key, listener in aws_lb_listener.this : key => {
+      arn               = listener.arn
+      load_balancer_arn = listener.load_balancer_arn
+      port              = listener.port
+      protocol          = listener.protocol
+    }
+  }
+}
+
 output "load_balancers" {
   description = "Map of load balancer name to the full load balancer resource."
   value       = aws_lb.this
+}
+
+output "log_bucket_policy_statements" {
+  description = "Map of bucket name to the statements that the bucket's policy needs for the logs of these load balancers, in the shape of policy_statements in libre-devops/s3-bucket/aws. Logs that are off are not in it. For one bucket and several calls, put the lists together: the Sids of each call are its own."
+  value       = local.log_bucket_policy_statements
 }
 
 output "target_group_arn_suffixes" {
@@ -51,6 +68,11 @@ output "target_group_names" {
 output "target_groups" {
   description = "Map of target group name to the full target group resource."
   value       = aws_lb_target_group.this
+}
+
+output "urls" {
+  description = "Map of `<load balancer>/<listener>` to where the listener answers: https:// or http:// and the DNS name on an application load balancer, with the port when it is not 443 or 80, and on a network load balancer the protocol, the DNS name and the port, such as tcp://<name>:5432. A gateway load balancer has none."
+  value       = local.urls
 }
 
 output "zone_ids" {

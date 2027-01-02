@@ -1,6 +1,6 @@
 # A caller of the module whose references are not known until apply: the VPC, its subnets, the
-# security group, the certificates, the target and the user pool are made in the same run. The aws
-# provider is declared here so that the mocked one is passed down.
+# security group, the certificates, the target, the user pool and the log buckets are made in the same run.
+# The aws provider is declared here so that the mocked one is passed down.
 terraform {
   required_version = ">= 1.17.0, < 2.0.0"
 
@@ -50,6 +50,11 @@ resource "aws_network_interface" "this" {
   subnet_id = aws_subnet.this["a"].id
 }
 
+# Two log buckets whose names AWS makes up, so that neither is known at plan.
+resource "aws_s3_bucket" "logs" {
+  for_each = toset(["access", "connection"])
+}
+
 resource "aws_lb_target_group" "elsewhere" {
   name     = "elsewhere"
   protocol = "HTTP"
@@ -75,7 +80,8 @@ module "lb" {
       security_groups = [aws_security_group.this.id]
 
       enable_deletion_protection = true
-      access_logs                = { bucket = "s3-ldo-euw2-tst-logs" }
+      access_logs                = { bucket = aws_s3_bucket.logs["access"].bucket }
+      connection_logs            = { bucket = aws_s3_bucket.logs["connection"].bucket }
 
       listeners = {
         https = {
@@ -110,6 +116,16 @@ output "listener_arns" {
 output "listener_rule_arns" {
   description = "The module's listener_rule_arns output."
   value       = module.lb.listener_rule_arns
+}
+
+output "log_bucket_policy_statements" {
+  description = "The module's log_bucket_policy_statements output."
+  value       = module.lb.log_bucket_policy_statements
+}
+
+output "log_buckets" {
+  description = "Names of the two log buckets."
+  value       = [for bucket in aws_s3_bucket.logs : bucket.bucket]
 }
 
 output "target_groups" {

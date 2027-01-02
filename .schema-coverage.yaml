@@ -16,3 +16,17 @@ exclusions:
     reason: >-
       The map key is the target group's name in this module, so name is always given in full.
       name_prefix makes a generated name and cannot be set together with name.
+  - path: aws_lambda_permission.statement_id_prefix
+    reason: >-
+      The module builds the statement id from the names of the target group and the target, so
+      statement_id is always given in full. statement_id_prefix cannot be set together with it.
+  - path: aws_lambda_permission.event_source_token
+    reason: For Alexa skills only. The caller here is always a load balancer.
+  - path: aws_lambda_permission.function_url_auth_type
+    reason: For calls to a function URL only. A load balancer invokes the function itself.
+  - path: aws_lambda_permission.invoked_via_function_url
+    reason: For calls to a function URL only. A load balancer invokes the function itself.
+  - path: aws_lambda_permission.principal_org_id
+    reason: >-
+      For a principal that is an account or a role. The principal here is always the Elastic Load
+      Balancing service.
