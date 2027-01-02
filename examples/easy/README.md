@@ -89,7 +89,7 @@ module "tags" {
 # Two private subnets with no way out: no internet gateway and no NAT gateway.
 module "vpc" {
   source  = "libre-devops/vpc/aws"
-  version = "~> 6.0"
+  version = "~> 6.2"
 
   tags = module.tags.tags
 
@@ -136,7 +136,7 @@ module "lb" {
 
   load_balancers = {
     (local.lb_name) = {
-      subnets         = module.vpc.subnet_ids_by_route_table["${local.vpc_name}/private"]
+      subnets         = module.vpc.subnet_ids_by_vpc[local.vpc_name]
       security_groups = [module.security_group.ids[local.group_name]]
 
       listeners = {
@@ -209,7 +209,7 @@ module "acm" {
 | <a name="module_lb"></a> [lb](#module\_lb) | ../../ | n/a |
 | <a name="module_security_group"></a> [security\_group](#module\_security\_group) | libre-devops/security-group/aws | ~> 6.0 |
 | <a name="module_tags"></a> [tags](#module\_tags) | libre-devops/tags/aws | ~> 6.0 |
-| <a name="module_vpc"></a> [vpc](#module\_vpc) | libre-devops/vpc/aws | ~> 6.0 |
+| <a name="module_vpc"></a> [vpc](#module\_vpc) | libre-devops/vpc/aws | ~> 6.2 |
 
 ## Resources
 

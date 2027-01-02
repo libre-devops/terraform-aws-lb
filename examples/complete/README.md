@@ -161,7 +161,7 @@ module "acm" {
 
 module "vpc" {
   source  = "libre-devops/vpc/aws"
-  version = "~> 6.0"
+  version = "~> 6.2"
 
   region = local.region
   tags   = module.tags.tags
@@ -314,7 +314,7 @@ module "lambda_function" {
       environment = { variables = { CERTIFICATE = tls_self_signed_cert.this.cert_pem } }
 
       vpc_config = {
-        subnet_ids         = module.vpc.subnet_ids_by_route_table["${local.vpc_name}/private"]
+        subnet_ids         = module.vpc.subnet_ids_by_vpc[local.vpc_name]
         security_group_ids = [module.security_group.ids[local.ask_group]]
       }
     }
@@ -367,7 +367,7 @@ module "lb" {
 
   load_balancers = {
     (local.alb_name) = {
-      subnets         = module.vpc.subnet_ids_by_route_table["${local.vpc_name}/private"]
+      subnets         = module.vpc.subnet_ids_by_vpc[local.vpc_name]
       security_groups = [module.security_group.ids[local.alb_group]]
 
       # The bucket's name and not an output of its module: the bucket needs this module first.
@@ -405,7 +405,7 @@ module "lb" {
 
     (local.cache_name) = {
       load_balancer_type = "network"
-      subnets            = module.vpc.subnet_ids_by_route_table["${local.vpc_name}/private"]
+      subnets            = module.vpc.subnet_ids_by_vpc[local.vpc_name]
       security_groups    = [module.security_group.ids[local.cache_group]]
       access_logs        = { bucket = local.log_bucket, prefix = "cache" }
 
@@ -448,7 +448,7 @@ module "nlb" {
   load_balancers = {
     (local.nlb_name) = {
       load_balancer_type = "network"
-      subnets            = module.vpc.subnet_ids_by_route_table["${local.vpc_name}/private"]
+      subnets            = module.vpc.subnet_ids_by_vpc[local.vpc_name]
       security_groups    = [module.security_group.ids[local.nlb_group]]
 
       listeners = {
@@ -489,7 +489,7 @@ module "nlb" {
 | <a name="module_s3"></a> [s3](#module\_s3) | libre-devops/s3-bucket/aws | ~> 6.0 |
 | <a name="module_security_group"></a> [security\_group](#module\_security\_group) | libre-devops/security-group/aws | ~> 6.0 |
 | <a name="module_tags"></a> [tags](#module\_tags) | libre-devops/tags/aws | ~> 6.0 |
-| <a name="module_vpc"></a> [vpc](#module\_vpc) | libre-devops/vpc/aws | ~> 6.0 |
+| <a name="module_vpc"></a> [vpc](#module\_vpc) | libre-devops/vpc/aws | ~> 6.2 |
 
 ## Resources
 

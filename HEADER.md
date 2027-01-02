@@ -142,9 +142,9 @@ does not connect to it.
 The examples are all internal. One that the internet can reach needs four things instead:
 
 - `internal = false`.
-- Subnets in two zones with a route to an internet gateway. In `libre-devops/vpc/aws` that is a route table
-  with `internet_gateway = true`, and the two subnets with that `route_table`. The targets stay in the private
-  subnets.
+- Subnets in two zones with a route to an internet gateway: `internet_gateway = true` on the VPC of
+  `libre-devops/vpc/aws`, a table from `libre-devops/route-table/aws` with a route to that gateway, and the two
+  subnets in that table's `subnet_associations`. The targets stay in the private subnets.
 - A security group rule that takes 443, and 80 for the redirect, from the clients' addresses. For a service
   that is open to everyone that is `0.0.0.0/0`.
 - A certificate for your domain that clients trust, and an alias record to the load balancer.
@@ -308,7 +308,7 @@ module "lb" {
 
   load_balancers = {
     (local.alb_name) = {
-      subnets         = module.vpc.subnet_ids_by_route_table["${local.vpc_name}/private"]
+      subnets         = module.vpc.subnet_ids_by_vpc[local.vpc_name]
       security_groups = [module.security_group.ids[local.alb_group_name]]
 
       listeners = {

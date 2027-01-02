@@ -51,7 +51,7 @@ module "acm" {
 
 module "vpc" {
   source  = "libre-devops/vpc/aws"
-  version = "~> 6.0"
+  version = "~> 6.2"
 
   vpcs = {
     (local.vpc_name) = {
@@ -110,7 +110,7 @@ module "lb" {
 
   load_balancers = {
     "alb-${var.short}-${var.loc}-${terraform.workspace}-min-001" = {
-      subnets         = module.vpc.subnet_ids_by_route_table["${local.vpc_name}/private"]
+      subnets         = module.vpc.subnet_ids_by_vpc[local.vpc_name]
       security_groups = [module.security_group.ids[local.group_name]]
 
       listeners = {
